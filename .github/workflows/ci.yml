@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Syntax check (app + tools)
+      - name: Syntax check (app + tools + tests)
         run: |
           python -m py_compile app.py
           for f in tools/*.py tests/*.py; do python -m py_compile "$f"; done
@@ -28,32 +28,62 @@ jobs:
         run: |
           for f in deploy.sh tools/*.sh; do bash -n "$f" && echo "bash -n OK: $f"; done
 
+      - name: Build a minimal test database
+        run: |
+          python3 - <<'PY'
+          import sqlite3
+          c = sqlite3.connect("hifz.db")
+          c.executescript("""
+          CREATE TABLE IF NOT EXISTS sure(broj INTEGER PRIMARY KEY, naziv_ar TEXT, naziv_translit TEXT,
+            naziv_bs TEXT, prijevod_naziva TEXT, broj_ajeta INTEGER, tip TEXT, redoslijed_objave INTEGER);
+          CREATE TABLE IF NOT EXISTS ajeti(id INTEGER PRIMARY KEY AUTOINCREMENT, sura INTEGER, ajet INTEGER,
+            tekst_ar TEXT, tekst_bs TEXT, tekst_en TEXT, broj_rijeci INTEGER, juz INTEGER, page INTEGER,
+            audio_alafasy TEXT);
+          CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+          CREATE TABLE IF NOT EXISTS napredak(id INTEGER PRIMARY KEY AUTOINCREMENT, cid TEXT, ts TEXT,
+            procenat REAL, detalj TEXT);
+          CREATE TABLE IF NOT EXISTS savjet_cache(k TEXT PRIMARY KEY, v TEXT);
+          """)
+          c.execute("INSERT OR REPLACE INTO sure VALUES(1,'الفاتحة','Al-Fatihah','Pristup','The Opening',7,'mekkijska',5)")
+          c.execute("INSERT INTO ajeti(sura,ajet,tekst_ar,tekst_bs,tekst_en,broj_rijeci,juz,page,audio_alafasy)"
+                    " VALUES(1,1,'بِسْمِ اللَّهِ','U ime Allaha','In the name of Allah',4,1,1,'')")
+          c.commit(); c.close()
+          print("test db OK")
+          PY
+
       - name: Smoke test (server starts, routes answer)
         run: |
           python3 - <<'PY'
-          import json, subprocess, sys, time, urllib.request
-          p = subprocess.Popen([sys.executable, "app.py"], env={"HIFZ_PORT": "8099", "PATH": "/usr/bin:/bin"},
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          import json, os, subprocess, sys, time, urllib.request
+          env = dict(os.environ, HIFZ_PORT="8099")
+          p = subprocess.Popen([sys.executable, "app.py"], env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+          base = "http://127.0.0.1:8099"
           try:
-              for _ in range(30):
+              for _ in range(40):
+                  if p.poll() is not None:
+                      print("server je izašao:", p.stdout.read().decode()[-800:]); sys.exit(1)
                   try:
-                      urllib.request.urlopen("http://127.0.0.1:8099/", timeout=2).read()
-                      break
+                      urllib.request.urlopen(base + "/", timeout=2).read(); break
                   except Exception:
                       time.sleep(0.5)
               else:
-                  print("server nije odgovorio"); sys.exit(1)
-              html = urllib.request.urlopen("http://127.0.0.1:8099/", timeout=5).read().decode("utf-8", "replace")
+                  print("server nije odgovorio"); print(p.stdout.read().decode()[-800:]); sys.exit(1)
+
+              html = urllib.request.urlopen(base + "/", timeout=5).read().decode("utf-8", "replace")
               assert "GAMA HIFZ" in html, "HTML ne sadrži naslov"
-              for path in ("/manifest.webmanifest", "/sw.js"):
-                  body = urllib.request.urlopen("http://127.0.0.1:8099" + path, timeout=5).read()
+              assert 'id="qInput"' in html, "nema polja pretrage"
+              for path in ("/manifest.webmanifest", "/sw.js", "/api/sure", "/api/search?q=milost"):
+                  body = urllib.request.urlopen(base + path, timeout=5).read()
                   assert body, f"{path} prazan"
-              print("smoke OK: HTML + manifest + sw.js")
+              sure = json.loads(urllib.request.urlopen(base + "/api/sure", timeout=5).read())
+              assert len(sure.get("sure", [])) == 1, "API /api/sure ne vraća testnu sura"
+              print("smoke OK: HTML + search + manifest + sw.js + API")
           finally:
               p.terminate()
           PY
 
-      - name: Route presence in source
+      - name: Routes present in source
         run: |
           grep -q '/api/search' app.py
           grep -q 'manifest.webmanifest' app.py
